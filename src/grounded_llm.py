@@ -40,9 +40,14 @@ class GroundedFinancialAssistant:
             provider or os.getenv("LLM_PROVIDER", "openai")
         ).lower().strip()
 
-        self.model_name = model or model_name or os.getenv(
-            "LLM_MODEL", "llama3.2:3b"
+        default_model = (
+            "gemini-3.5-flash"
+            if self.provider in ("gemini", "google")
+            else "llama3.2:3b"
         )
+        self.model_name = model or model_name or os.getenv("LLM_MODEL") or default_model
+        if self.provider in ("gemini", "google") and "llama" in (self.model_name or "").lower():
+            self.model_name = "gemini-3.5-flash"
 
         self.base_url = base_url or os.getenv("LLM_BASE_URL", "http://localhost:11434/v1")
 

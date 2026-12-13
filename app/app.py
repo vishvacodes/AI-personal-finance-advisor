@@ -259,10 +259,13 @@ def load_prediction_services():
     model_name = _get_app_secret("LLM_MODEL")
 
     # Default to Gemini when GEMINI_API_KEY is configured in Streamlit secrets/env
-    # without an explicit LLM_PROVIDER, instead of falling back to localhost Ollama.
+    # without an explicit LLM_PROVIDER, and ensure Gemini never inherits a llama model default.
     if not provider and gemini_key:
         provider = "gemini"
-        model_name = model_name or "gemini-3.5-flash"
+    if provider and provider.lower() in ("gemini", "google") and (
+        not model_name or "llama" in model_name.lower()
+    ):
+        model_name = "gemini-3.5-flash"
 
     assistant = GroundedFinancialAssistant(
         provider=provider,
