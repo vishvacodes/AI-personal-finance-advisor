@@ -52,7 +52,7 @@ An evidence-based, privacy-first, and grounded **AI Personal Finance Advisor** b
                                    │
                                    ▼
           GROUNDED FINANCIAL ADVISOR (src/grounded_llm.py)
-      (Provider-agnostic: Ollama / OpenAI-compatible / Offline Fallback)
+      (Provider-agnostic: Gemini / OpenAI-compatible / Ollama / Offline Fallback)
 ```
 
 ---

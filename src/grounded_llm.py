@@ -134,9 +134,8 @@ class GroundedFinancialAssistant:
                 from google import genai
 
                 self.client = genai.Client(api_key=self.api_key)
-
-                # Probe the configured model; fall back to gemini-2.5-flash on 404.
-                self.model_name = self._resolve_gemini_model(self.client, self.model_name)
+                if self.model_name in self._gemini_model_cache:
+                    self.model_name = self._gemini_model_cache[self.model_name]
 
                 logger.info(
                     f"Gemini client initialized with model "
@@ -170,65 +169,51 @@ class GroundedFinancialAssistant:
             self.client = None
 
     # ------------------------------------------------------------------
-    # GEMINI MODEL PROBE  (result cached per process via class variable)
+    # GEMINI LAZY 404 FALLBACK  (cached per process, never blocks startup)
     # ------------------------------------------------------------------
 
     _gemini_model_cache: dict = {}  # class-level: requested_name -> resolved_name
 
-    @classmethod
-    def _resolve_gemini_model(cls, client: Any, requested: str) -> str:
-        """Probe the requested Gemini model once per process; cache the result.
-
-        Falls through to the next candidate only on a genuine HTTP 404 /
-        'model not found' error.  Any other exception (network, auth, quota)
-        is treated as transient: we keep the requested name and let individual
-        call sites handle it.
-        """
-        if requested in cls._gemini_model_cache:
-            return cls._gemini_model_cache[requested]
-
-        FALLBACKS = [
+    def _call_gemini_with_fallback(self, contents: str) -> Optional[str]:
+        """Invoke Gemini generate_content, falling back lazily only on 404/model-not-found."""
+        requested = self._gemini_model_cache.get(self.model_name, self.model_name)
+        fallbacks = [
             "gemini-2.5-flash",
             "gemini-flash-latest",
             "gemini-3.5-flash",
         ]
-        candidates = [requested] + [f for f in FALLBACKS if f != requested]
+        candidates = [requested] + [f for f in fallbacks if f != requested]
 
+        last_not_found = None
         for candidate in candidates:
             try:
-                client.models.generate_content(model=candidate, contents="ping")
-                if candidate != requested:
+                response = self.client.models.generate_content(
+                    model=candidate,
+                    contents=contents,
+                )
+                if candidate != self.model_name:
                     logger.warning(
                         "Gemini model '%s' not found (404); switched to '%s'.",
-                        requested, candidate,
+                        self.model_name,
+                        candidate,
                     )
-                else:
-                    logger.info("Gemini model '%s' confirmed available.", candidate)
-                cls._gemini_model_cache[requested] = candidate
-                return candidate
-            except Exception as e:
-                err = str(e).lower()
-                # Only a genuine 404 / model-not-found warrants trying the next candidate.
+                    self._gemini_model_cache[self.model_name] = candidate
+                    self.model_name = candidate
+                return response.text
+            except Exception as exc:
+                err = str(exc).lower()
                 if "404" in err or "model not found" in err:
+                    last_not_found = exc
                     logger.debug(
-                        "Gemini probe: model '%s' returned 404 — trying next.", candidate
+                        "Gemini call: model '%s' returned 404 — trying next.",
+                        candidate,
                     )
                     continue
-                # Transient error (network, auth, quota): keep requested.
-                logger.warning(
-                    "Gemini model probe failed with non-404 error (%s); "
-                    "keeping '%s' and deferring to call-site handling.",
-                    type(e).__name__, requested,
-                )
-                cls._gemini_model_cache[requested] = requested
-                return requested
+                raise
 
-        logger.warning(
-            "No Gemini model in %s responded; keeping '%s' as-is.",
-            candidates, requested,
-        )
-        cls._gemini_model_cache[requested] = requested
-        return requested
+        if last_not_found is not None:
+            raise last_not_found
+        return None
 
 
     # ------------------------------------------------------------------
@@ -814,11 +799,7 @@ class GroundedFinancialAssistant:
 
         try:
             if self.provider in ("gemini", "google"):
-                response = self.client.models.generate_content(
-                    model=self.model_name,
-                    contents=prompt,
-                )
-                text_out = response.text
+                text_out = self._call_gemini_with_fallback(prompt)
 
             elif self.provider == "openai":
                 response = self.client.chat.completions.create(
@@ -945,13 +926,9 @@ class GroundedFinancialAssistant:
                 text_out = response.choices[0].message.content
 
             elif self.provider in ("gemini", "google"):
-                response = self.client.models.generate_content(
-                    model=self.model_name,
-                    contents=(
-                        f"{system_prompt}\n\n{prompt}"
-                    ),
+                text_out = self._call_gemini_with_fallback(
+                    f"{system_prompt}\n\n{prompt}"
                 )
-                text_out = response.text
 
             elif self.provider == "anthropic":
                 response = self.client.messages.create(

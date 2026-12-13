@@ -7,6 +7,12 @@ ROOT_DIR = Path(__file__).resolve().parent.parent
 if str(ROOT_DIR) not in sys.path:
     sys.path.insert(0, str(ROOT_DIR))
 
+try:
+    from dotenv import load_dotenv
+    load_dotenv(ROOT_DIR / ".env", override=False)
+except ImportError:
+    pass
+
 import streamlit as st
 import pandas as pd
 import plotly.express as px
@@ -226,6 +232,20 @@ st.markdown(
 # =============================================================================
 # LOAD MODEL AND SERVICES
 # =============================================================================
+def _get_app_secret(key: str, default=None):
+    """Read config from environment variables first, then Streamlit secrets."""
+    val = os.getenv(key)
+    if val and str(val).strip():
+        return str(val).strip()
+    try:
+        secret_val = st.secrets.get(key, None)
+        if secret_val and str(secret_val).strip():
+            return str(secret_val).strip()
+    except Exception:
+        pass
+    return default
+
+
 @st.cache_resource
 def load_prediction_services():
     """Load and cache the existing model and finance services."""
@@ -233,15 +253,22 @@ def load_prediction_services():
     explainer = ModelExplainer(predictor)
     anomaly_detector = SpendingAnomalyDetector()
 
-    api_key = os.getenv("GEMINI_API_KEY")
+    gemini_key = _get_app_secret("GEMINI_API_KEY")
+    api_key = _get_app_secret("LLM_API_KEY") or gemini_key
+    provider = _get_app_secret("LLM_PROVIDER")
+    model_name = _get_app_secret("LLM_MODEL")
 
-    if not api_key:
-        try:
-            api_key = st.secrets.get("GEMINI_API_KEY", None)
-        except Exception:
-            api_key = None
+    # Default to Gemini when GEMINI_API_KEY is configured in Streamlit secrets/env
+    # without an explicit LLM_PROVIDER, instead of falling back to localhost Ollama.
+    if not provider and gemini_key:
+        provider = "gemini"
+        model_name = model_name or "gemini-3.5-flash"
 
-    assistant = GroundedFinancialAssistant(api_key=api_key)
+    assistant = GroundedFinancialAssistant(
+        provider=provider,
+        model_name=model_name,
+        api_key=api_key,
+    )
 
     return predictor, explainer, anomaly_detector, assistant
 
@@ -680,6 +707,17 @@ elif nav_option == "🤖 AI Financial Chatbot":
         "Ask about spending, monthly cash flow, recurring expenses, "
         "forecasts, and transaction classifications."
     )
+
+    if model_loaded and assistant.client is not None:
+        st.caption(
+            f"🟢 Advisor Engine: **{assistant.provider.title()}** (`{assistant.model_name}`) • "
+            "PrivacyGuard (38-field allowlist) & Numeric Grounding Active"
+        )
+    else:
+        st.caption(
+            "🟡 Advisor Engine: **Offline Deterministic Mode** • "
+            "PrivacyGuard (38-field allowlist) & Numeric Grounding Active"
+        )
 
     if st.session_state.user_df is not None:
         active_df = (
@@ -1658,57 +1696,103 @@ elif nav_option == "🔍 Model & Data Quality":
     results_dir = Path("results")
 
     tab_bm, tab_leak, tab_indian, tab_calib, tab_legacy = st.tabs([
-        "🏆 7-Candidate Model Comparison",
+        "🏆 6-Model Benchmark Suite",
         "🛡️ Merchant Splitting & Leakage Audit",
-        "🇮🇳 Indian Banking & Rent Rule",
-        "🔀 Calibration & Threshold Routing",
+        "🇮🇳 Indian Banking & Rent Evaluation",
+        "🔀 Calibration & Error Analysis",
         "📊 Preprocessing & Statistics",
     ])
 
     with tab_bm:
-        st.subheader("7-Model Benchmark Suite (Project Brief v2)")
+        st.subheader("6-Model Evaluation Benchmark (Zero-Leakage Partitions)")
         st.markdown(
-            "Comparison across 7 candidate models evaluated on an **identical 10-split Stratified Group K-Fold split** "
-            "with zero merchant overlap between train and test, tested against synthetic Indian banking text noise."
+            "All 6 evaluated architectures (**Candidate Linear SVM**, **DistilBERT**, **LightGBM 20k**, "
+            "**MiniLM-L6-v2 + LogReg**, **XGBoost**, and **Legacy SVM**) measured on identical leakage-safe splits "
+            "using **Accuracy** and **Macro-F1**."
         )
 
-        cons_file = results_dir / "model_comparison_consolidated.csv"
-        seeds_file = results_dir / "compare_v2_seeds.csv"
+        prf_file = results_dir / "prf_summary.csv"
+        ind10_file = results_dir / "prf_indian_10class.csv"
 
-        if seeds_file.exists():
-            st.markdown("##### Measured Multi-Seed Performance (Seeds 42, 43, 44)")
-            df_seeds = pd.read_csv(seeds_file)
-            st.dataframe(df_seeds, width="stretch", hide_index=True)
+        if prf_file.exists():
+            df_prf = pd.read_csv(prf_file)
 
-        if cons_file.exists():
-            st.markdown("##### Consolidated 7-Candidate Architecture Overview")
-            df_cons = pd.read_csv(cons_file)
-            st.dataframe(df_cons, width="stretch", hide_index=True)
+            # Build clean headline summary table across datasets
+            acc_pivot = df_prf.pivot(index="model", columns="dataset", values="accuracy")
+            f1_pivot = df_prf.pivot(index="model", columns="dataset", values="macro_F1")
+
+            summary_rows = []
+            model_order = [
+                "DistilBERT",
+                "Candidate_SVM",
+                "LightGBM",
+                "MiniLM_LogReg",
+                "XGBoost",
+                "Legacy_SVM",
+            ]
+            ind10_map = {}
+            if ind10_file.exists():
+                df_ind10_all = pd.read_csv(ind10_file)
+                df_ind10 = df_ind10_all[df_ind10_all["dataset"] == "indian_100_10class"]
+                ind10_map = dict(zip(df_ind10["model"], df_ind10["accuracy"]))
+
+            for m_name in model_order:
+                if m_name not in acc_pivot.index:
+                    continue
+                summary_rows.append({
+                    "Model": "LightGBM (20k artifact)" if m_name == "LightGBM" else m_name,
+                    "Clean Acc": f"{float(acc_pivot.loc[m_name, 'clean']):.4f}",
+                    "Clean Macro-F1": f"{float(f1_pivot.loc[m_name, 'clean']):.4f}",
+                    "Noisy V2 Acc": f"{float(acc_pivot.loc[m_name, 'noisy_v2']):.4f}",
+                    "Noisy V2 Macro-F1": f"{float(f1_pivot.loc[m_name, 'noisy_v2']):.4f}",
+                    "Char-Swap Acc (N=3,985)": f"{float(acc_pivot.loc[m_name, 'char_swap']):.4f}",
+                    "Indian 11-Class Acc (N=105)": f"{float(acc_pivot.loc[m_name, 'indian_105']):.4f}",
+                    "Indian 10-Class Acc (N=100)": f"{float(ind10_map[m_name]):.4f}" if m_name in ind10_map else "—",
+                })
+
+            st.markdown("##### Headline Accuracy & Macro-F1 Across All Benchmarks")
+            st.dataframe(pd.DataFrame(summary_rows), width="stretch", hide_index=True)
+
+            with st.expander("📋 Full Precision / Recall / F1 Breakdown (results/prf_summary.csv)"):
+                st.dataframe(df_prf, width="stretch", hide_index=True)
         else:
-            # Render authoritative specification table
-            st.markdown("##### Consolidated 7-Candidate Architecture Overview")
-            cand_overview = pd.DataFrame([
-                {"Model_ID": "Model 1", "Model_Name": "TF-IDF (char 2-5) + Logistic Regression", "Status": "MEASURED (3 seeds)", "Resource_Profile": "CPU Lightweight", "Notes": "Fastest inference (~0.0016 ms/txn), robust linear boundary on sparse n-grams."},
-                {"Model_ID": "Model 2", "Model_Name": "TF-IDF + Linear SVM (Calibrated)", "Status": "MEASURED (3 seeds)", "Resource_Profile": "CPU Lightweight", "Notes": "Highest clean accuracy (~98.9%), CalibratedClassifierCV calibrated probabilities."},
-                {"Model_ID": "Model 3", "Model_Name": "TF-IDF + LightGBM (max_depth=6, num_leaves=63)", "Status": "MEASURED (3 seeds)", "Resource_Profile": "CPU Multicore", "Notes": "Trees underperform linear models on 20,000 sparse n-grams, ~28x slower inference."},
-                {"Model_ID": "Model 4", "Model_Name": "TF-IDF + XGBoost (tree_method=hist)", "Status": "MEASURED (3 seeds)", "Resource_Profile": "CPU Multicore / GPU", "Notes": "Histogram binning with validation early stopping on noisy validation split."},
-                {"Model_ID": "Model 5", "Model_Name": "Sentence Transformers (all-MiniLM-L6-v2) + LogReg", "Status": "NOT RUN (Reproducible GPU workflow provided)", "Resource_Profile": "T4 GPU / 4GB RAM", "Notes": "Dense semantic embeddings (~384 dim). Workflow: notebooks/04b_sentence_embeddings.py"},
-                {"Model_ID": "Model 6", "Model_Name": "Fine-Tuned ModernBERT / DistilBERT", "Status": "NOT RUN (Reproducible GPU workflow provided)", "Resource_Profile": "NVIDIA T4 / A100 GPU", "Notes": "Contextual attention transformer fine-tuning. Workflow: notebooks/05_modernbert_training.py"},
-                {"Model_ID": "Model 7", "Model_Name": "Llama 3.2 1B Instruct with QLoRA (4-bit)", "Status": "NOT RUN (Reproducible GPU workflow provided)", "Resource_Profile": "NVIDIA A10G / A100 GPU", "Notes": "Parameter-efficient QLoRA causal LLM classifier. Workflow: notebooks/06_llama_qlora_training.py"},
-            ])
-            st.dataframe(cand_overview, width="stretch", hide_index=True)
+            st.warning("Benchmark summary file `results/prf_summary.csv` not found.")
+
+        ablation_file = results_dir / "xgb_ablation_results.csv"
+        lgb_cmp_file = results_dir / "lightgbm_3k_vs_20k.csv"
+        if ablation_file.exists() or lgb_cmp_file.exists():
+            col_ab1, col_ab2 = st.columns(2)
+            with col_ab1:
+                if ablation_file.exists():
+                    st.markdown("##### Fair XGBoost Ablation (3k Char N-Grams)")
+                    st.dataframe(pd.read_csv(ablation_file), width="stretch", hide_index=True)
+                    st.caption(
+                        "Matching 3k features lifts XGBoost clean accuracy from 0.7261 → 0.8882 (variant a) "
+                        "and tuning reaches 0.9351 (variant e), leaving a 3.8 pp clean accuracy gap to LightGBM 3k (0.9732)."
+                    )
+            with col_ab2:
+                if lgb_cmp_file.exists():
+                    st.markdown("##### LightGBM 3k Reference vs 20k Artifact")
+                    st.dataframe(pd.read_csv(lgb_cmp_file), width="stretch", hide_index=True)
+                    st.caption(
+                        "`LightGBM_3k` = `matched_lightgbm_3k.joblib` (ablation ref); "
+                        "`LightGBM_20k` = `lightgbm_transaction_classifier.joblib` (headline benchmark artifact)."
+                    )
 
         boot_file = results_dir / "bootstrap_confidence_intervals.csv"
         if boot_file.exists():
             st.markdown("##### Group-Bootstrap 95% Confidence Intervals (Resampled by Merchant)")
             df_boot = pd.read_csv(boot_file)
             st.dataframe(df_boot, width="stretch", hide_index=True)
-            st.caption("Resampling by core merchant cluster avoids narrow row-level variance inflation.")
+            st.caption("Resampling across 803 core merchant clusters avoids narrow row-level variance inflation.")
 
         st.info(
-            "💡 **Core ML Finding**: Calibrated linear models (LogReg and LinearSVM) consistently outperform "
-            "gradient-boosted trees on 20,000-dimensional sparse character n-gram text. Linear models integrate subtle "
-            "sub-string cues across all 20,000 features simultaneously, whereas shallow tree splits are limited to a fraction of features."
+            "💡 **Deployment Decision**: **Candidate Linear SVM (`variant_b_candidate.joblib`)** is deployed because it "
+            "delivers near-peak clean performance (**0.9900** macro-F1) while leading all models under independent Indian "
+            "banking noise (**0.7660** Noisy V2 macro-F1; **0.8795** char-swap macro-F1) at **4.96 ms** single-call CPU latency "
+            "— avoiding DistilBERT's noise drop (**0.6960** macro-F1, **ECE=0.24**). "
+            "**Future Work**: QLoRA fine-tuning of Llama 3.2 1B (`notebooks/06_llama_qlora_training.py`) requires an A10G/A100 GPU "
+            "and exceeds `<5 ms` real-time CPU latency targets."
         )
 
     with tab_leak:
@@ -1738,29 +1822,53 @@ elif nav_option == "🔍 Model & Data Quality":
         )
 
     with tab_indian:
-        st.subheader("Indian Banking Text Evaluation & Rent Rule Integration")
+        st.subheader("Real-World Indian Banking Evaluation & Class Balance")
         st.markdown(
-            "Evaluating model behavior on real-world Indian transaction noise (UPI VPAs, POS merchant wrappers, NEFT/IMPS references) "
-            "and resolving domain categories absent from training data."
+            "Evaluating model-only generalization on real Indian transaction text (`data/own_test_indian.csv`, N=105) "
+            "with and without the unseen `Rent` category."
         )
 
-        own_eval_file = results_dir / "own_test_evaluation.csv"
-        if own_eval_file.exists():
-            df_own_eval = pd.read_csv(own_eval_file)
-            st.dataframe(df_own_eval, width="stretch", hide_index=True)
-            st.caption("Evaluated on data/own_test_indian.csv (100 Indian banking transactions).")
+        if ind10_file.exists():
+            st.markdown("##### 10-Class (N=100, Excluding Unseen Rent) vs 11-Class (N=105)")
+            df_ind_cmp = pd.read_csv(ind10_file)
+            st.dataframe(df_ind_cmp, width="stretch", hide_index=True)
+            st.caption(
+                "Candidate SVM scores 92/100 (92.00%) on the 10 trained classes and 92/105 (87.62%) when the 5 unseen Rent rows are included. "
+                "DistilBERT Indian results are preliminary (trained on the original seed before 8 overlapping merchants were removed)."
+            )
 
-        st.success(
-            "**Keyword Rent Rule Attribution**: The HuggingFace training set contains 10 target categories but does NOT contain a 'Rent' category. "
-            "Consequently, an ML model alone will misclassify rent payments into Financial Services or Utilities. "
-            "Our deterministic `with_rent_rule()` regex router intercepts `rent|landlord|pg|lease|housing society` before the ML classifier. "
-            "We strictly report model-only vs model+rule accuracy separately so rule successes are never falsely attributed to ML generalization."
+        st.warning(
+            "**Rent Class & Offline Regex Scope**: All ML models were trained on **10 categories** (`Rent` is absent from training data), "
+            "so every model scores **0.00 recall** on the 5 `Rent` rows (most commonly misclassifying them as `Income`). "
+            "A deterministic regex rule (`with_rent_rule()` in `src/model_comparison_suite.py`) exists **strictly for offline evaluation** "
+            "and is **NOT deployed in this Streamlit app**, so headline metrics remain honest model-only performance."
         )
+
+        class_dist_png = results_dir / "class_distribution.png"
+        class_dist_csv = results_dir / "class_distribution.csv"
+        if class_dist_png.exists():
+            st.markdown("##### Dataset Class Balance (`results/class_distribution.png`)")
+            st.image(str(class_dist_png), caption="Class balance across train, clean test, Noisy V2, Indian N=105, and Indian seed.", width="stretch")
+        if class_dist_csv.exists():
+            with st.expander("📊 View Class Counts & Percentages (`results/class_distribution.csv`)"):
+                st.dataframe(pd.read_csv(class_dist_csv), width="stretch", hide_index=True)
+
+        cm_ind_svm = results_dir / "confusion_matrix_candidate_svm_indian_105.png"
+        cm_ind_bert = results_dir / "confusion_matrix_distilbert_indian_105.png"
+        if cm_ind_svm.exists() or cm_ind_bert.exists():
+            st.markdown("##### Indian N=105 Confusion Matrices (Model-Only)")
+            col_i1, col_i2 = st.columns(2)
+            with col_i1:
+                if cm_ind_svm.exists():
+                    st.image(str(cm_ind_svm), caption="Candidate SVM — Indian N=105", width="stretch")
+            with col_i2:
+                if cm_ind_bert.exists():
+                    st.image(str(cm_ind_bert), caption="DistilBERT — Indian N=105", width="stretch")
 
     with tab_calib:
-        st.subheader("Model Calibration & Low-Confidence Review Routing")
+        st.subheader("Model Calibration, Threshold Routing & Per-Class Diagnostics")
         st.markdown(
-            "Well-calibrated probabilities enable confident automation while safely routing uncertain predictions to human review."
+            "Temperature-scaled probabilities enable confident automation while routing uncertain predictions to human review."
         )
 
         thresh_file = results_dir / "confidence_threshold_routing.csv"
@@ -1770,19 +1878,32 @@ elif nav_option == "🔍 Model & Data Quality":
             st.caption("Thresholds tuned strictly on the noisy validation split (never on test data).")
 
         col_cm1, col_cm2 = st.columns(2)
+        cm_svm_noisy = results_dir / "confusion_matrix_candidate_svm_noisy_v2.png"
+        cm_bert_noisy = results_dir / "confusion_matrix_distilbert_noisy_v2.png"
         with col_cm1:
-            cm_clean_path = results_dir / "confusion_matrix_clean.png"
-            if cm_clean_path.exists():
-                st.image(str(cm_clean_path), caption="Confusion Matrix on Clean Unseen Merchants", width="stretch")
-            elif (reports_dir / "confusion_matrix.png").exists():
-                st.image(str(reports_dir / "confusion_matrix.png"), caption="Confusion Matrix", width="stretch")
+            if cm_svm_noisy.exists():
+                st.image(str(cm_svm_noisy), caption="Candidate SVM — Noisy V2 Confusion Matrix", width="stretch")
+            elif (results_dir / "confusion_matrix_clean.png").exists():
+                st.image(str(results_dir / "confusion_matrix_clean.png"), caption="Confusion Matrix on Clean Unseen Merchants", width="stretch")
         with col_cm2:
-            cm_noisy_path = results_dir / "confusion_matrix_noisy.png"
-            if cm_noisy_path.exists():
-                st.image(str(cm_noisy_path), caption="Confusion Matrix on Noisy Indian Text (NEFT/IMPS)", width="stretch")
+            if cm_bert_noisy.exists():
+                st.image(str(cm_bert_noisy), caption="DistilBERT — Noisy V2 Confusion Matrix", width="stretch")
+            elif (results_dir / "confusion_matrix_noisy.png").exists():
+                st.image(str(results_dir / "confusion_matrix_noisy.png"), caption="Confusion Matrix on Noisy Indian Text", width="stretch")
 
+        prf_pc_file = results_dir / "prf_per_class.csv"
         per_class_file = results_dir / "per_class_metrics.csv"
-        if per_class_file.exists():
+        if prf_pc_file.exists():
+            st.markdown("##### Per-Class Precision, Recall, and F1 Breakdown (`results/prf_per_class.csv`)")
+            df_pc_all = pd.read_csv(prf_pc_file)
+            pc_c1, pc_c2 = st.columns(2)
+            with pc_c1:
+                sel_model = st.selectbox("Filter Model", sorted(df_pc_all["model"].unique()), index=0, key="prf_pc_model")
+            with pc_c2:
+                sel_ds = st.selectbox("Filter Dataset", sorted(df_pc_all["dataset"].unique()), index=0, key="prf_pc_ds")
+            filtered_pc = df_pc_all[(df_pc_all["model"] == sel_model) & (df_pc_all["dataset"] == sel_ds)]
+            st.dataframe(filtered_pc, width="stretch", hide_index=True)
+        elif per_class_file.exists():
             st.markdown("##### Per-Class Precision, Recall, and F1 Breakdown (Clean vs Noisy)")
             df_pc = pd.read_csv(per_class_file)
             st.dataframe(df_pc, width="stretch", hide_index=True)
